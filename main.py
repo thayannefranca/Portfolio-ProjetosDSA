@@ -17,6 +17,7 @@ def import_simpy_package():
     import importlib
     import sys
 
+    # Remove temporariamente caminhos locais para evitar conflito com um arquivo local chamado simpy.py
     script_dir = str(Path(__file__).resolve().parent)
     original_path = list(sys.path)
     local_paths_to_remove = {"", script_dir}
@@ -62,6 +63,7 @@ class SimulationConfig:
 
     @property
     def available_minutes(self) -> int:
+        # Calcula o tempo disponível total do dia simulado em minutos
         return self.shifts_per_day * self.hours_per_shift * 60
 
 
@@ -126,6 +128,7 @@ def read_real_hourly_production(excel_path: Path, prefer_total_sheet: bool = Tru
     By default, this function uses TOTAL because it already joins the months.
     If TOTAL is not available, it falls back to the monthly sheets.
     """
+    # Tenta primeiro ler a aba consolidada TOTAL
     if prefer_total_sheet:
         try:
             df = pd.read_excel(excel_path, sheet_name=TOTAL_SHEET, header=1)
@@ -135,6 +138,7 @@ def read_real_hourly_production(excel_path: Path, prefer_total_sheet: bool = Tru
         except Exception:
             pass
 
+    # Caso a aba TOTAL não esteja disponível, junta as abas mensais
     frames = []
     for sheet in REAL_PRODUCTION_SHEETS:
         try:
@@ -159,6 +163,7 @@ def normalize_production_df(df: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing production columns: {missing}")
 
+    # Mantém apenas as colunas necessárias e padroniza tipos
     result = df[required].copy()
     result["LINE"] = result["LINE"].astype(str).str.strip()
     result["LOB"] = result["LOB"].astype(str).str.strip()
@@ -168,6 +173,8 @@ def normalize_production_df(df: pd.DataFrame) -> pd.DataFrame:
     result["TURNO"] = pd.to_numeric(result["TURNO"], errors="coerce")
     result["QTY"] = pd.to_numeric(result["QTY"], errors="coerce").fillna(0).astype(int)
     result["QTY_FAIL"] = pd.to_numeric(result["QTY_FAIL"], errors="coerce").fillna(0).astype(int)
+
+    # Remove linhas inválidas e mantém apenas registros com produção positiva
     result = result.dropna(subset=["LINE", "LOB", "FAMILY", "DIA", "HORA"])
     result = result[result["QTY"] > 0].reset_index(drop=True)
     result["DATE"] = result["DIA"].dt.date.astype(str)
@@ -183,6 +190,7 @@ def read_uph_table(excel_path: Path) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing UPH columns: {missing}")
 
+    # A tabela UPH informa produtividade, tempo e headcount por família/linha
     result = df[required + (["MIN_HC"] if "MIN_HC" in df.columns else [])].copy()
     result["FAMILY"] = result["FAMILY"].astype(str).str.strip()
     result["LOB"] = result["LOB"].astype(str).str.strip()
@@ -201,6 +209,7 @@ def classify_abc_from_volume(df: pd.DataFrame, key_col: str, qty_col: str) -> pd
     result["volume_share"] = result[qty_col] / total if total else 0
     result["cumulative_share"] = result["volume_share"].cumsum()
 
+    # Classificação ABC: A concentra maior volume, B intermediário, C menor volume
     def to_class(value: float) -> str:
         if value <= 0.80:
             return "A"
@@ -214,11 +223,13 @@ def classify_abc_from_volume(df: pd.DataFrame, key_col: str, qty_col: str) -> pd
 
 def build_product_profiles(production_df: pd.DataFrame, uph_df: pd.DataFrame, config: SimulationConfig) -> List[ProductProfile]:
     """Create product profiles from real production and UPH data."""
+    # Agrega produção real por família, LOB e data
     daily = (
         production_df.groupby(["FAMILY", "LOB", "DATE"], as_index=False)
         .agg(daily_qty=("QTY", "sum"), daily_fail=("QTY_FAIL", "sum"))
     )
 
+    # Calcula estatísticas históricas por família de produto
     product_base = (
         daily.groupby(["FAMILY", "LOB"], as_index=False)
         .agg(
@@ -246,6 +257,7 @@ def build_product_profiles(production_df: pd.DataFrame, uph_df: pd.DataFrame, co
         .agg(table_uph=("UPH", "mean"), table_tempo=("TEMPO", "mean"))
     )
 
+    # Identifica a linha em que cada família teve maior volume histórico
     preferred_line = (
         production_df.groupby(["FAMILY", "LINE"], as_index=False)["QTY"].sum()
         .sort_values(["FAMILY", "QTY"], ascending=[True, False])
@@ -261,6 +273,8 @@ def build_product_profiles(production_df: pd.DataFrame, uph_df: pd.DataFrame, co
     for row in merged.itertuples(index=False):
         table_uph = float(row.table_uph) if pd.notna(row.table_uph) and row.table_uph > 0 else config.default_uph
         observed_uph = float(row.observed_uph) if pd.notna(row.observed_uph) and row.observed_uph > 0 else table_uph
+
+        # Define o tempo de processo usando a tabela real; se não existir, estima via UPH
         if pd.notna(row.table_tempo) and row.table_tempo > 0:
             process_time_min = float(row.table_tempo)
         else:
@@ -289,6 +303,7 @@ def build_product_profiles(production_df: pd.DataFrame, uph_df: pd.DataFrame, co
 
 def build_line_profiles(production_df: pd.DataFrame, uph_df: pd.DataFrame, config: SimulationConfig) -> Dict[str, LineProfile]:
     """Create line profiles from real production and UPH data."""
+    # Resume o histórico de produção por linha
     base = (
         production_df.groupby("LINE", as_index=False)
         .agg(
@@ -307,8 +322,11 @@ def build_line_profiles(production_df: pd.DataFrame, uph_df: pd.DataFrame, confi
     profiles = {}
     for row in merged.itertuples(index=False):
         avg_hc = float(row.avg_hc) if pd.notna(row.avg_hc) and row.avg_hc > 0 else config.operators_per_concurrent_unit
+
+        # Estima o WIP máximo da linha a partir do headcount médio
         estimated_wip = max(1, math.ceil(avg_hc / config.operators_per_concurrent_unit))
         max_wip = max(1, min(config.max_wip_per_line, estimated_wip))
+
         profiles[str(row.LINE)] = LineProfile(
             line_id=str(row.LINE),
             total_qty=int(row.total_qty),
@@ -330,11 +348,13 @@ def select_simulation_date(production_df: pd.DataFrame, requested_date: Optional
     if not available_dates:
         raise ValueError("No valid production dates were found.")
 
+    # Se o usuário informou uma data, valida se ela existe nos dados reais
     if requested_date:
         if requested_date not in available_dates:
             raise ValueError(f"Date {requested_date} not found. Available range: {available_dates[0]} to {available_dates[-1]}.")
         return requested_date
 
+    # Caso nenhuma data seja informada, usa a última data disponível
     return available_dates[-1]
 
 
@@ -344,11 +364,14 @@ def build_daily_plan(production_df: pd.DataFrame, selected_date: str, config: Si
     if day_df.empty:
         raise ValueError(f"No production rows found for {selected_date}.")
 
+    # Agrupa a demanda real do dia por linha, LOB e família
     plan = (
         day_df.groupby(["LINE", "LOB", "FAMILY"], as_index=False)
         .agg(planned_qty=("QTY", "sum"), planned_fail=("QTY_FAIL", "sum"))
         .sort_values(["LINE", "LOB", "FAMILY"])
     )
+
+    # Permite aumentar ou reduzir a demanda com um fator de escala
     plan["planned_qty"] = (plan["planned_qty"] * config.demand_scale).round().astype(int)
     plan = plan[plan["planned_qty"] > 0].reset_index(drop=True)
     plan["selected_date"] = selected_date
@@ -367,6 +390,7 @@ def get_process_parameters(
     pair = uph_df[(uph_df["LINE"] == line_id) & (uph_df["FAMILY"] == family)]
     profile = product_profiles.get(family)
 
+    # Prioriza parâmetros específicos da combinação linha-família
     if not pair.empty:
         tempo = pd.to_numeric(pair["TEMPO"], errors="coerce").dropna()
         uph = pd.to_numeric(pair["UPH"], errors="coerce").dropna()
@@ -412,6 +436,8 @@ def produce_unit(
 ) -> Iterable:
     """Simulate one unit entering a line slot, being processed and possibly ending after the horizon."""
     unit_record["release_time"] = env.now
+
+    # Solicita um recurso da linha. Se todos os slots estiverem ocupados, a unidade entra na fila
     request = runtime_line.resource.request()
     unit_record["status"] = "waiting"
     yield request
@@ -422,6 +448,7 @@ def produce_unit(
     unit_record["status"] = "in_process"
     runtime_line.started_units += 1
 
+    # Adiciona variação ao tempo de processo para representar incerteza operacional
     sigma = max(0.05, process_time_min * min(0.40, max(0.05, variability)) * 0.25)
     sampled_process_time = max(0.05, random.normalvariate(process_time_min, sigma))
     total_processing_time = setup_time_min + sampled_process_time
@@ -433,6 +460,7 @@ def produce_unit(
     runtime_line.busy_time += total_processing_time
     runtime_line.completed_units += 1
 
+    # Registra os tempos finais da unidade simulada
     unit_record["end_time"] = end_time
     unit_record["setup_time"] = setup_time_min
     unit_record["process_time"] = sampled_process_time
@@ -458,6 +486,7 @@ def release_line_plan(
 
     unit_seq = 0
     for batch in line_plan.itertuples(index=False):
+        # Cada lote representa uma combinação de linha, LOB e família
         setup_time = setup_time_between_lobs(previous_lob, str(batch.LOB), config)
         process_time, uph_value, variability = get_process_parameters(
             line_id=str(batch.LINE),
@@ -477,6 +506,8 @@ def release_line_plan(
 
         for batch_unit_index in range(1, int(batch.planned_qty) + 1):
             unit_seq += 1
+
+            # Guarda o histórico da unidade para análise posterior
             unit_record = {
                 "unit_id": f"{line_id}-{unit_seq:06d}",
                 "selected_date": str(batch.selected_date),
@@ -496,6 +527,8 @@ def release_line_plan(
                 "flow_time": None,
             }
             unit_records.append(unit_record)
+
+            # Cria o processo SimPy da unidade
             env.process(
                 produce_unit(
                     env=env,
@@ -507,6 +540,7 @@ def release_line_plan(
                     config=config,
                 )
             )
+
             if release_interval > 0:
                 yield env.timeout(release_interval)
 
@@ -527,6 +561,7 @@ def simulate_day(
     runtime_lines: Dict[str, RuntimeLine] = {}
     unit_records: List[dict] = []
 
+    # Cria um recurso SimPy para cada linha de produção
     for line_id, line_plan in plan_df.groupby("LINE"):
         if line_id not in line_profiles:
             continue
@@ -534,6 +569,8 @@ def simulate_day(
         resource = simpy.Resource(env, capacity=profile.max_wip)
         runtime = RuntimeLine(env=env, profile=profile, resource=resource)
         runtime_lines[line_id] = runtime
+
+        # Inicia o processo de liberação das unidades daquela linha
         env.process(
             release_line_plan(
                 env=env,
@@ -547,6 +584,7 @@ def simulate_day(
             )
         )
 
+    # Executa a simulação até o fim do horizonte diário
     env.run(until=config.available_minutes)
 
     events_df = pd.DataFrame(unit_records)
@@ -564,6 +602,7 @@ def simulate_day(
         effective_capacity_minutes = config.available_minutes * runtime.profile.max_wip
         utilization = runtime.busy_time / effective_capacity_minutes if effective_capacity_minutes else 0
 
+        # Consolida métricas por linha após a simulação
         line_metrics.append(
             {
                 "line_id": line_id,
@@ -585,6 +624,7 @@ def simulate_day(
 
     line_metrics_df = pd.DataFrame(line_metrics).sort_values("line_id").reset_index(drop=True)
 
+    # Resumo geral da simulação
     summary = pd.DataFrame(
         [
             {
@@ -659,6 +699,7 @@ def save_outputs(
     product_df = pd.DataFrame([asdict(p) for p in product_profiles])
     line_df = pd.DataFrame([asdict(p) for p in line_profiles.values()]).sort_values("line_id")
 
+    # Salva bases limpas, perfis calculados, plano diário, eventos e métricas
     production_df.to_csv(config.output_dir / "01_real_hourly_production_clean.csv", index=False, encoding="utf-8-sig")
     uph_df.to_csv(config.output_dir / "02_real_uph_clean.csv", index=False, encoding="utf-8-sig")
     product_df.to_csv(config.output_dir / "03_product_profiles_real.csv", index=False, encoding="utf-8-sig")
@@ -668,6 +709,7 @@ def save_outputs(
     line_metrics_df.to_csv(config.output_dir / "07_line_metrics_v3.csv", index=False, encoding="utf-8-sig")
     summary_df.to_csv(config.output_dir / "08_summary_v3.csv", index=False, encoding="utf-8-sig")
 
+    # Salva também os parâmetros usados para permitir rastreabilidade da simulação
     config_dict = asdict(config)
     config_dict["output_dir"] = str(config.output_dir)
     with open(config.output_dir / "parameters_v3.json", "w", encoding="utf-8") as file:
@@ -705,6 +747,7 @@ def main() -> None:
         release_policy=args.release_policy,
     )
 
+    # Fluxo principal: leitura dos dados, criação dos perfis, plano diário, simulação e saída
     production_df = read_real_hourly_production(args.excel_path)
     uph_df = read_uph_table(args.excel_path)
     product_profiles = build_product_profiles(production_df, uph_df, config)
